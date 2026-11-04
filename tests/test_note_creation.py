@@ -534,6 +534,76 @@ class TestNoteCreation(unittest.TestCase):
         row = self.conn.execute(f"SELECT color FROM {tbl['name']} WHERE id = ?", (note_id,)).fetchone()
         self.assertEqual(row["color"], "Blue")
 
+    def test_set_note_important_updates_both_database_flags_only(self):
+        note_dir = os.path.join(self.tmpdir.name, "important_update")
+        note_id, created = self._create_note_record("important update", note_dir, area="")
+
+        notes_routes._set_note_important(note_id, True)
+
+        with open(created["full_path"], "r", encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertNotIn("important:", text)
+        tbl = common_utils.get_table_def("notes")
+        row = self.conn.execute(
+            f"SELECT important, is_important FROM {tbl['name']} WHERE id = ?",
+            (note_id,),
+        ).fetchone()
+        self.assertEqual(row["important"], "true")
+        self.assertEqual(row["is_important"], "true")
+
+        notes_routes._set_note_important(note_id, False)
+        row = self.conn.execute(
+            f"SELECT important, is_important FROM {tbl['name']} WHERE id = ?",
+            (note_id,),
+        ).fetchone()
+        self.assertEqual(row["important"], "false")
+        self.assertEqual(row["is_important"], "false")
+
+    def test_bulk_important_route_updates_each_selected_note(self):
+        note_dir = os.path.join(self.tmpdir.name, "bulk_important")
+        first_id, _first = self._create_note_record("first important", note_dir, area="")
+        second_id, _second = self._create_note_record("second important", note_dir, area="")
+        app = Flask(__name__)
+
+        with app.test_request_context(
+            "/notes/api/important-selected",
+            method="POST",
+            json={"note_ids": [first_id, second_id, first_id], "is_important": True},
+        ):
+            with patch.object(notes_routes.security, "can_edit_note", return_value=True):
+                response, status = notes_routes.important_selected_notes_route()
+
+        self.assertEqual(status, 200)
+        self.assertEqual(response.get_json()["updated_ids"], [first_id, second_id])
+        tbl = common_utils.get_table_def("notes")
+        rows = self.conn.execute(
+            f"SELECT important, is_important FROM {tbl['name']} WHERE id IN (?, ?) ORDER BY id",
+            (first_id, second_id),
+        ).fetchall()
+        self.assertEqual(
+            [(row["important"], row["is_important"]) for row in rows],
+            [("true", "true"), ("true", "true")],
+        )
+
+        with app.test_request_context(
+            "/notes/api/important-selected",
+            method="POST",
+            json={"note_ids": [first_id, second_id], "is_important": False},
+        ):
+            with patch.object(notes_routes.security, "can_edit_note", return_value=True):
+                response, status = notes_routes.important_selected_notes_route()
+
+        self.assertEqual(status, 200)
+        self.assertEqual(response.get_json()["updated"], 2)
+        rows = self.conn.execute(
+            f"SELECT important, is_important FROM {tbl['name']} WHERE id IN (?, ?) ORDER BY id",
+            (first_id, second_id),
+        ).fetchall()
+        self.assertEqual(
+            [(row["important"], row["is_important"]) for row in rows],
+            [("false", "false"), ("false", "false")],
+        )
+
     def test_note_view_uses_database_metadata_not_front_matter(self):
         note_dir = os.path.join(self.tmpdir.name, "view_db_metadata")
         note_id, created = self._create_note_record("view db metadata", note_dir, area="")
@@ -1021,6 +1091,21 @@ class TestNoteCreation(unittest.TestCase):
         preview_html = preview.get_data(as_text=True)
         self.assertIn("note-card", preview_html)
         self.assertIn("link-select", preview_html)
+
+    def test_note_list_table_and_grid_selected_menus_include_important_actions(self):
+        note_dir = os.path.join(self.tmpdir.name, "bulk_important_views")
+        self._create_note_record("bulk important views", note_dir, area="")
+        app = self._notes_test_app()
+        app.jinja_env.globals["csrf_token"] = lambda: ""
+        client = app.test_client()
+
+        for url in ("/notes/list", "/notes/table", "/notes/cards"):
+            with self.subTest(url=url):
+                response = client.get(url)
+                html = response.get_data(as_text=True)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn('<option value="mark-important">Mark Important</option>', html)
+                self.assertIn('<option value="unmark-important">UnMark Important</option>', html)
 
     def test_notes_sort_by_size_uses_numeric_order(self):
         note_dir = os.path.join(self.tmpdir.name, "numeric_size_sort")

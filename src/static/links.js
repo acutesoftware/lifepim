@@ -1255,6 +1255,20 @@
           })
           .catch(() => showToast({ message: "Couldn't update selected note colors." }));
       };
+      const setSelectedNotesImportant = (isImportant) => {
+        const noteIds = noteIdsFromSelection();
+        if (!noteIds.length) {
+          showToast({ message: "Select one or more notes first." });
+          return;
+        }
+        postJson("/notes/api/important-selected", { note_ids: noteIds, is_important: isImportant })
+          .then((data) => {
+            const action = isImportant ? "Marked" : "Unmarked";
+            showToast({ message: `${action} ${data.updated || 0} selected note(s) as important.` });
+            window.location.reload();
+          })
+          .catch(() => showToast({ message: "Couldn't update selected notes." }));
+      };
       const deleteSelectedPlaces = () => {
         const placeIds = placeIdsFromSelection();
         if (!placeIds.length) {
@@ -1366,6 +1380,10 @@
             moveSelectedNotes();
           } else if (action === "color") {
             colorSelectedNotes();
+          } else if (action === "mark-important") {
+            setSelectedNotesImportant(true);
+          } else if (action === "unmark-important") {
+            setSelectedNotesImportant(false);
           } else if (action === "rescan") {
             rescanSelectedPlaces();
           }

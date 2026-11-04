@@ -3220,6 +3220,19 @@ def _set_note_color(note_id, color):
     return _note_file_state(note_path) if note_path and os.path.isfile(note_path) else None
 
 
+def _set_note_important(note_id, is_important):
+    note, tbl = _get_note_record(note_id)
+    if not note or not tbl:
+        raise ValueError("Note not found.")
+    value = _note_bool_text(is_important)
+    values_map = {col: note.get(col, "") for col in tbl["col_list"]}
+    values_map["important"] = value
+    values_map["is_important"] = value
+    values = [values_map.get(col, "") for col in tbl["col_list"]]
+    if not data.update_record(data._get_conn(), tbl["name"], note_id, tbl["col_list"], values):
+        raise ValueError("Unable to update note importance.")
+
+
 def _derived_area_for_note_id(note_id):
     tbl = get_table_def("notes")
     if not tbl:
@@ -3429,6 +3442,37 @@ def color_selected_notes_route():
             updated_ids.append(note_id)
         except Exception as exc:
             errors.append({"note_id": note_id, "error": str(exc)})
+    status = 207 if errors and updated else (403 if errors else 200)
+    return jsonify({"updated": updated, "updated_ids": updated_ids, "errors": errors}), status
+
+
+@notes_bp.route('/api/important-selected', methods=["POST"])
+def important_selected_notes_route():
+    payload = request.get_json(silent=True) or {}
+    if "is_important" not in payload:
+        return jsonify({"error": "Missing is_important value."}), 400
+    is_important = _note_bool(payload.get("is_important"))
+    note_ids = []
+    for raw_id in payload.get("note_ids") or []:
+        try:
+            note_ids.append(int(raw_id))
+        except (TypeError, ValueError):
+            continue
+    note_ids = list(dict.fromkeys(note_ids))
+    if not note_ids:
+        return jsonify({"updated": 0, "updated_ids": [], "errors": []})
+    updated_ids = []
+    errors = []
+    for note_id in note_ids:
+        if not security.can_edit_note(note_id, current_user):
+            errors.append({"note_id": note_id, "error": "forbidden"})
+            continue
+        try:
+            _set_note_important(note_id, is_important)
+            updated_ids.append(note_id)
+        except Exception as exc:
+            errors.append({"note_id": note_id, "error": str(exc)})
+    updated = len(updated_ids)
     status = 207 if errors and updated else (403 if errors else 200)
     return jsonify({"updated": updated, "updated_ids": updated_ids, "errors": errors}), status
 
