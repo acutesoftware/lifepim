@@ -1,4 +1,6 @@
 import json
+import hashlib
+import mimetypes
 import os
 import re
 import shlex
@@ -33,6 +35,7 @@ APP_KIND_OPTIONS = (
 )
 
 APP_RUN_STATUSES = ("Starting", "Running", "Completed", "Failed")
+ACTIVE_RUN_STATUSES = ("Starting", "Running")
 
 ACTION_TYPE_OPTIONS = (
     "EXECUTABLE",
@@ -55,6 +58,7 @@ PARAMETER_TYPE_OPTIONS = (
 
 PARAMETER_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+OUTPUT_PREVIEW_OPTIONS = ("auto", "image", "text", "download")
 
 PROJECT_KINDS = {"Development Project", "Repository"}
 SCRIPT_KINDS = {"Script", "Command", "SQL Script", "Utility"}
@@ -118,6 +122,7 @@ CREATE TABLE IF NOT EXISTS lp_app_action (
     working_directory TEXT,
     arguments        TEXT,
     parameter_schema_json TEXT,
+    output_config_json TEXT,
     agent_allowed    INTEGER NOT NULL DEFAULT 0,
     requires_confirmation INTEGER NOT NULL DEFAULT 1,
     sort_order       INTEGER NOT NULL DEFAULT 100,
@@ -142,6 +147,11 @@ CREATE TABLE IF NOT EXISTS lp_app_run (
     command          TEXT,
     arguments        TEXT,
     working_directory TEXT,
+    parameter_values_json TEXT,
+    action_snapshot_json TEXT,
+    output_config_json TEXT,
+    argv_json TEXT,
+    phase TEXT,
     exit_code        INTEGER,
     stdout_log       TEXT,
     stderr_log       TEXT,
@@ -156,6 +166,39 @@ ON lp_app_run (owner_user_id, app_id, requested_at DESC);
 
 CREATE INDEX IF NOT EXISTS ix_lp_app_run_status
 ON lp_app_run (status, requested_at DESC);
+
+CREATE TABLE IF NOT EXISTS lp_app_action_preference (
+    app_action_preference_id INTEGER PRIMARY KEY,
+    owner_user_id INTEGER,
+    owner_scope TEXT NOT NULL,
+    app_id INTEGER NOT NULL,
+    app_action_id INTEGER NOT NULL,
+    parameter_values_json TEXT NOT NULL,
+    updated_utc TEXT NOT NULL,
+    UNIQUE (owner_scope, app_id, app_action_id)
+);
+
+CREATE TABLE IF NOT EXISTS lp_app_run_output (
+    app_run_output_id INTEGER PRIMARY KEY,
+    owner_user_id INTEGER,
+    app_run_id INTEGER NOT NULL,
+    output_key TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    configured_path TEXT,
+    stored_path TEXT,
+    required INTEGER NOT NULL DEFAULT 0,
+    preview_preference TEXT NOT NULL DEFAULT 'auto',
+    status TEXT NOT NULL DEFAULT 'Pending',
+    detected_type TEXT,
+    size_bytes INTEGER,
+    verification_details TEXT,
+    pre_state_json TEXT,
+    created_utc TEXT NOT NULL,
+    updated_utc TEXT NOT NULL,
+    UNIQUE (app_run_id, output_key)
+);
+
+CREATE INDEX IF NOT EXISTS ix_lp_app_run_output_run ON lp_app_run_output (app_run_id, output_key);
 """
 
 _APPS_SCHEMA_READY_CONN_IDS = set()
@@ -250,8 +293,10 @@ def _apps_schema_is_current(conn):
     return (
         {"app_id", "app_key", "title", "kind", "favorite", "last_used_date", "import_source", "import_source_path", "imported_date", "import_metadata"}.issubset(_table_columns(conn, "lp_app"))
         and {"app_id", "area_id"}.issubset(_table_columns(conn, "lp_app_area"))
-        and {"app_id", "action_name", "action_type", "is_default", "parameter_schema_json", "agent_allowed", "requires_confirmation"}.issubset(_table_columns(conn, "lp_app_action"))
-        and {"app_run_id", "app_id", "status", "requested_at", "started_at", "finished_at", "stdout_log", "stderr_log"}.issubset(_table_columns(conn, "lp_app_run"))
+        and {"app_id", "action_name", "action_type", "is_default", "parameter_schema_json", "output_config_json", "agent_allowed", "requires_confirmation"}.issubset(_table_columns(conn, "lp_app_action"))
+        and {"app_run_id", "app_id", "status", "requested_at", "started_at", "finished_at", "stdout_log", "stderr_log", "parameter_values_json", "action_snapshot_json", "output_config_json", "argv_json", "phase"}.issubset(_table_columns(conn, "lp_app_run"))
+        and _table_exists(conn, "lp_app_action_preference")
+        and _table_exists(conn, "lp_app_run_output")
         and not _table_exists(conn, "lp_apps")
     )
 
@@ -301,6 +346,7 @@ def _migrate_apps_schema(conn):
         action_cols = _table_columns(conn, "lp_app_action")
         action_additions = {
             "parameter_schema_json": "TEXT",
+            "output_config_json": "TEXT",
             "agent_allowed": "INTEGER NOT NULL DEFAULT 0",
             "requires_confirmation": "INTEGER NOT NULL DEFAULT 1",
         }
@@ -318,6 +364,11 @@ def _migrate_apps_schema(conn):
             "command": "TEXT",
             "arguments": "TEXT",
             "working_directory": "TEXT",
+            "parameter_values_json": "TEXT",
+            "action_snapshot_json": "TEXT",
+            "output_config_json": "TEXT",
+            "argv_json": "TEXT",
+            "phase": "TEXT",
             "exit_code": "INTEGER",
             "stdout_log": "TEXT",
             "stderr_log": "TEXT",
@@ -332,6 +383,21 @@ def _migrate_apps_schema(conn):
         conn.execute("UPDATE lp_app_run SET status = 'Starting' WHERE COALESCE(status, '') = ''")
         conn.execute("UPDATE lp_app_run SET created_utc = COALESCE(NULLIF(created_utc, ''), requested_at, ?) WHERE COALESCE(created_utc, '') = ''", (now,))
         conn.execute("UPDATE lp_app_run SET updated_utc = COALESCE(NULLIF(updated_utc, ''), requested_at, ?) WHERE COALESCE(updated_utc, '') = ''", (now,))
+    # Repair legacy duplicate active rows before adding the atomic guard.
+    conn.execute(
+        "UPDATE lp_app_run SET status='Failed', finished_at=COALESCE(finished_at, ?), "
+        "error_message=COALESCE(error_message, 'Interrupted: superseded legacy active run.'), updated_utc=? "
+        "WHERE status IN ('Starting','Running') AND app_action_id IS NOT NULL AND app_run_id NOT IN ("
+        "SELECT MAX(app_run_id) FROM lp_app_run WHERE status IN ('Starting','Running') AND app_action_id IS NOT NULL "
+        "GROUP BY COALESCE(owner_user_id,-1), app_action_id)",
+        (now, now),
+    )
+    # One active run per action. COALESCE gives legacy/null owners a stable scope.
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_lp_app_run_active_action "
+        "ON lp_app_run (COALESCE(owner_user_id, -1), app_action_id) "
+        "WHERE app_action_id IS NOT NULL AND status IN ('Starting', 'Running')"
+    )
 
 
 def ensure_file_inventory_app(conn=None, owner_user_id=None):
@@ -514,11 +580,72 @@ def parameter_schema_from_json(value):
     return json.loads(normalized) if normalized else {"version": 1, "parameters": []}
 
 
+def normalize_output_config(value):
+    if isinstance(value, dict):
+        raw = value
+    elif isinstance(value, list):
+        raw = {"version": 1, "outputs": value}
+    else:
+        text = _clean_text(value)
+        if not text:
+            return ""
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Generated outputs are not valid JSON: {exc.msg}.")
+    outputs = raw.get("outputs") or []
+    if not isinstance(outputs, list):
+        raise ValueError("Generated outputs must be a list.")
+    cleaned, seen = [], set()
+    for idx, output in enumerate(outputs, start=1):
+        if not isinstance(output, dict):
+            raise ValueError(f"Generated output {idx} must be an object.")
+        key = _clean_text(output.get("key"))
+        path = _clean_text(output.get("path"))
+        if not key and not path:
+            continue
+        if not PARAMETER_NAME_RE.match(key):
+            raise ValueError(f"Generated output key '{key}' must be a simple identifier.")
+        if key in seen:
+            raise ValueError(f"Generated output key '{key}' is duplicated.")
+        seen.add(key)
+        if not path:
+            raise ValueError(f"Generated output '{key}' needs a path template.")
+        preview = _clean_text(output.get("preview")).lower() or "auto"
+        if preview not in OUTPUT_PREVIEW_OPTIONS:
+            raise ValueError(f"Generated output '{key}' has unsupported preview '{preview}'.")
+        cleaned.append({
+            "key": key,
+            "label": _clean_text(output.get("label")) or key.replace("_", " ").title(),
+            "path": path,
+            "required": 1 if _is_truthy(output.get("required")) else 0,
+            "preview": preview,
+            "external": 1 if _is_truthy(output.get("external")) else 0,
+        })
+    return json.dumps({"version": 1, "outputs": cleaned}, ensure_ascii=True, separators=(",", ":")) if cleaned else ""
+
+
+def output_config_from_json(value):
+    normalized = normalize_output_config(value)
+    return json.loads(normalized) if normalized else {"version": 1, "outputs": []}
+
+
 def action_has_parameters(action):
     try:
         return bool(parameter_schema_from_json(action.get("parameter_schema_json")).get("parameters"))
     except Exception:
         return bool(_clean_text(action.get("parameter_schema_json")))
+
+
+def action_has_outputs(action):
+    try:
+        return bool(output_config_from_json(action.get("output_config_json")).get("outputs"))
+    except Exception:
+        return bool(_clean_text(action.get("output_config_json")))
+
+
+def action_uses_workbench(action):
+    return action_has_parameters(action) or action_has_outputs(action)
 
 
 def area_options(selected_area_ids=None, conn=None, owner_user_id=None):
@@ -921,6 +1048,7 @@ def set_app_actions(app_id, actions, conn=None, owner_user_id=None):
                 "working_directory": _clean_text(action.get("working_directory")),
                 "arguments": _clean_text(action.get("arguments")),
                 "parameter_schema_json": normalize_parameter_schema(action.get("parameter_schema_json") or action.get("parameter_schema")),
+                "output_config_json": normalize_output_config(action.get("output_config_json") or action.get("output_config")),
                 "agent_allowed": 1 if _is_truthy(action.get("agent_allowed")) else 0,
                 "requires_confirmation": 0 if action.get("requires_confirmation") in (0, False, "0", "false", "off", "no") else 1,
                 "sort_order": _clean_int(action.get("sort_order"), idx * 10) or idx * 10,
@@ -946,7 +1074,7 @@ def set_app_actions(app_id, actions, conn=None, owner_user_id=None):
         if action.get("app_action_id"):
             conn.execute(
                 "UPDATE lp_app_action SET action_name = ?, action_type = ?, command = ?, working_directory = ?, "
-                "arguments = ?, parameter_schema_json = ?, agent_allowed = ?, requires_confirmation = ?, "
+                "arguments = ?, parameter_schema_json = ?, output_config_json = ?, agent_allowed = ?, requires_confirmation = ?, "
                 "sort_order = ?, is_default = ?, updated_utc = ? "
                 "WHERE owner_user_id IS ? AND app_id = ? AND app_action_id = ?",
                 (
@@ -956,6 +1084,7 @@ def set_app_actions(app_id, actions, conn=None, owner_user_id=None):
                     action["working_directory"],
                     action["arguments"],
                     action["parameter_schema_json"],
+                    action["output_config_json"],
                     action["agent_allowed"],
                     action["requires_confirmation"],
                     action["sort_order"],
@@ -970,8 +1099,8 @@ def set_app_actions(app_id, actions, conn=None, owner_user_id=None):
             conn.execute(
                 "INSERT INTO lp_app_action "
                 "(owner_user_id, app_id, action_name, action_type, command, working_directory, arguments, "
-                "parameter_schema_json, agent_allowed, requires_confirmation, sort_order, is_default, created_utc, updated_utc) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "parameter_schema_json, output_config_json, agent_allowed, requires_confirmation, sort_order, is_default, created_utc, updated_utc) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     owner_user_id,
                     app_id,
@@ -981,6 +1110,7 @@ def set_app_actions(app_id, actions, conn=None, owner_user_id=None):
                     action["working_directory"],
                     action["arguments"],
                     action["parameter_schema_json"],
+                    action["output_config_json"],
                     action["agent_allowed"],
                     action["requires_confirmation"],
                     action["sort_order"],
@@ -1192,6 +1322,193 @@ def _create_run_log_files(run_id):
     return stdout_log, stderr_log
 
 
+def _owner_scope(owner_user_id):
+    return f"user:{int(owner_user_id)}" if owner_user_id is not None else "legacy:null"
+
+
+def recover_stale_action_runs(action_id, conn=None, owner_user_id=None):
+    """Release clearly abandoned workers without ever calling them completed."""
+    conn = _get_conn(conn)
+    owner_user_id = _owner_user_id(owner_user_id)
+    rows = conn.execute(
+        "SELECT * FROM lp_app_run WHERE owner_user_id IS ? AND app_action_id=? AND status IN ('Starting','Running')",
+        (owner_user_id, action_id),
+    ).fetchall()
+    now_dt = datetime.now(timezone.utc)
+    for row in rows:
+        requested = _parse_utc(row["requested_at"])
+        age = (now_dt - requested).total_seconds() if requested else 0
+        stale = age > 604800 or (row["status"] == "Starting" and age > 600)
+        if row["status"] == "Running" and age > 60:
+            pid = row["process_id"]
+            if pid:
+                try:
+                    os.kill(int(pid), 0)
+                except (OSError, ValueError):
+                    stale = True
+            elif age > 43200:
+                stale = True
+        if stale:
+            conn.execute(
+                "UPDATE lp_app_run SET status='Failed', finished_at=?, phase='Interrupted', "
+                "error_message='Worker was interrupted or disappeared before completion.', updated_utc=? "
+                "WHERE app_run_id=? AND status IN ('Starting','Running')",
+                (_utc_now(), _utc_now(), row["app_run_id"]),
+            )
+    conn.commit()
+
+
+def _json_load_object(value):
+    try:
+        result = json.loads(value or "{}")
+        return result if isinstance(result, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def get_action_preference(app_id, action_id, conn=None, owner_user_id=None):
+    conn = _get_conn(conn)
+    ensure_apps_schema(conn)
+    owner_user_id = _owner_user_id(owner_user_id)
+    row = conn.execute(
+        "SELECT parameter_values_json FROM lp_app_action_preference "
+        "WHERE owner_scope = ? AND app_id = ? AND app_action_id = ?",
+        (_owner_scope(owner_user_id), app_id, action_id),
+    ).fetchone()
+    return _json_load_object(row["parameter_values_json"]) if row else None
+
+
+def save_action_preference(app_id, action_id, values, conn=None, owner_user_id=None):
+    conn = _get_conn(conn)
+    owner_user_id = _owner_user_id(owner_user_id)
+    now = _utc_now()
+    payload = json.dumps(values or {}, ensure_ascii=False, separators=(",", ":"))
+    conn.execute(
+        "INSERT INTO lp_app_action_preference "
+        "(owner_user_id, owner_scope, app_id, app_action_id, parameter_values_json, updated_utc) "
+        "VALUES (?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(owner_scope, app_id, app_action_id) DO UPDATE SET "
+        "owner_user_id=excluded.owner_user_id, parameter_values_json=excluded.parameter_values_json, updated_utc=excluded.updated_utc",
+        (owner_user_id, _owner_scope(owner_user_id), app_id, action_id, payload, now),
+    )
+
+
+def reconcile_parameter_values(parameter_schema_json, saved_values):
+    """Return current-schema values and labels explaining incompatible saved values."""
+    schema = parameter_schema_from_json(parameter_schema_json)
+    saved_values = saved_values if isinstance(saved_values, dict) else {}
+    result, warnings = {}, []
+    for param in schema.get("parameters", []):
+        name = param["name"]
+        fallback_param = dict(param)
+        # Page loading must be able to show an empty required default. Required
+        # is enforced when the user submits, not while constructing the form.
+        fallback_param["required"] = 0
+        fallback_schema = json.dumps({"version": 1, "parameters": [fallback_param]})
+        if name not in saved_values:
+            result[name] = validate_parameter_values(
+                fallback_schema, {name: param.get("default", "")}
+            )[name]
+            continue
+        candidate = saved_values[name]
+        try:
+            result[name] = validate_parameter_values(
+                json.dumps({"version": 1, "parameters": [param]}), {name: candidate}
+            )[name]
+        except ValueError:
+            fallback = validate_parameter_values(
+                fallback_schema, {name: param.get("default", "")}
+            )[name]
+            result[name] = fallback
+            warnings.append(f"Saved value for '{param.get('label') or name}' is no longer compatible; its current default is shown.")
+    return result, warnings
+
+
+def _file_state(path):
+    try:
+        if not os.path.isfile(path):
+            return {"exists": False}
+        stat = os.stat(path)
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return {"exists": True, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": digest.hexdigest()}
+    except OSError as exc:
+        return {"exists": False, "error": str(exc)}
+
+
+def _replace_placeholders(text, values, context="value"):
+    placeholders = set(PLACEHOLDER_RE.findall(text or ""))
+    unknown = sorted(placeholders - set(values))
+    if unknown:
+        raise ValueError(f"Unknown {context} placeholder(s): {', '.join(unknown)}.")
+    return PLACEHOLDER_RE.sub(lambda match: str(values.get(match.group(1), "")), text or "")
+
+
+def _prepare_run_outputs(run_id, owner_user_id, output_config_json, parameter_values, conn):
+    run_dir, _, _ = _run_log_paths(run_id)
+    output_dir = os.path.join(run_dir, "outputs")
+    os.makedirs(output_dir, exist_ok=True)
+    reserved = {"run_id", "run_dir", "output_dir"}
+    collisions = sorted(reserved.intersection(parameter_values or {}))
+    if collisions:
+        raise ValueError(f"Parameter name(s) collide with reserved runtime placeholders: {', '.join(collisions)}.")
+    substitutions = dict(parameter_values or {})
+    substitutions.update({"run_id": run_id, "run_dir": run_dir, "output_dir": output_dir})
+    resolved = []
+    for output in output_config_from_json(output_config_json).get("outputs", []):
+        placeholder_name = f"output_{output['key']}"
+        if placeholder_name in substitutions:
+            raise ValueError(f"Generated output '{output['key']}' collides with placeholder '{{{placeholder_name}}}'.")
+        configured = _replace_placeholders(output["path"], substitutions, "output path")
+        path = os.path.abspath(configured if os.path.isabs(configured) else os.path.join(output_dir, configured))
+        external = bool(output.get("external"))
+        if external:
+            if not os.path.isabs(configured):
+                raise ValueError(f"External output '{output['key']}' must use an absolute path.")
+        else:
+            try:
+                if os.path.commonpath([os.path.realpath(path), os.path.realpath(output_dir)]) != os.path.realpath(output_dir):
+                    raise ValueError(f"Generated output '{output['key']}' must stay inside this run's output directory.")
+            except ValueError:
+                raise ValueError(f"Generated output '{output['key']}' has an invalid path.")
+        item = dict(output)
+        item.update({"resolved_path": path, "external": 1 if external else 0})
+        if external:
+            active_paths = conn.execute(
+                "SELECT o.configured_path FROM lp_app_run_output o JOIN lp_app_run r ON r.app_run_id=o.app_run_id "
+                "WHERE r.status IN ('Starting','Running') AND r.app_run_id<>?",
+                (run_id,),
+            ).fetchall()
+            canonical = os.path.normcase(os.path.realpath(path))
+            if any(os.path.normcase(os.path.realpath(row["configured_path"] or "")) == canonical for row in active_paths):
+                raise ValueError(f"Fixed output '{output['label']}' is already in use by another active run.")
+        resolved.append(item)
+        substitutions[placeholder_name] = path
+    now = _utc_now()
+    for output in resolved:
+        pre_state = _file_state(output["resolved_path"]) if output["external"] else {"exists": False}
+        conn.execute(
+            "INSERT INTO lp_app_run_output "
+            "(owner_user_id, app_run_id, output_key, display_name, configured_path, required, preview_preference, "
+            "status, pre_state_json, created_utc, updated_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (owner_user_id, run_id, output["key"], output["label"], output["resolved_path"],
+             output["required"], output["preview"], "Pending", json.dumps(pre_state), now, now),
+        )
+    return resolved, substitutions
+
+
+def _render_run_argv(action, parameter_values, substitutions):
+    values = validate_parameter_values(action.get("parameter_schema_json"), parameter_values)
+    all_values = dict(values)
+    all_values.update(substitutions)
+    template = _clean_text(action.get("arguments"))
+    tokens = split_arguments(template)
+    rendered = [_replace_placeholders(token, all_values, "argument") for token in tokens]
+    return rendered, values
+
+
 def create_app_run(app_id, action_id=None, parameter_values=None, extra_args=None, trigger_source="manual", conn=None, owner_user_id=None):
     conn = _get_conn(conn)
     ensure_apps_schema(conn)
@@ -1199,29 +1516,40 @@ def create_app_run(app_id, action_id=None, parameter_values=None, extra_args=Non
     app = app_get(app_id, conn=conn, owner_user_id=owner_user_id)
     if not app:
         raise ValueError("App not found.")
-    action = prepare_action_for_run(get_default_action(app, action_id=action_id), parameter_values=parameter_values, extra_args=extra_args)
+    action = dict(get_default_action(app, action_id=action_id) or {})
+    if not action:
+        raise ValueError("No launch action is configured.")
+    recover_stale_action_runs(action.get("app_action_id"), conn=conn, owner_user_id=owner_user_id)
+    parameter_values = validate_parameter_values(action.get("parameter_schema_json"), parameter_values or {})
     now = _utc_now()
-    cur = conn.execute(
-        "INSERT INTO lp_app_run "
-        "(owner_user_id, app_id, app_action_id, status, requested_at, command, arguments, working_directory, "
-        "trigger_source, created_utc, updated_utc) "
-        "VALUES (?, ?, ?, 'Starting', ?, ?, ?, ?, ?, ?, ?)",
-        (
-            owner_user_id,
-            app_id,
-            action.get("app_action_id"),
-            now,
-            _clean_text(action.get("command")),
-            _clean_text(action.get("arguments")),
-            _clean_text(action.get("working_directory")),
-            _clean_text(trigger_source) or "manual",
-            now,
-            now,
-        ),
-    )
+    snapshot = {key: action.get(key) for key in (
+        "app_action_id", "action_name", "action_type", "command", "working_directory", "arguments",
+        "parameter_schema_json", "output_config_json"
+    )}
+    try:
+        cur = conn.execute(
+            "INSERT INTO lp_app_run "
+            "(owner_user_id, app_id, app_action_id, status, requested_at, command, arguments, working_directory, "
+            "parameter_values_json, action_snapshot_json, output_config_json, phase, trigger_source, created_utc, updated_utc) "
+            "VALUES (?, ?, ?, 'Starting', ?, ?, ?, ?, ?, ?, ?, 'Preparing', ?, ?, ?)",
+            (owner_user_id, app_id, action.get("app_action_id"), now, _clean_text(action.get("command")),
+             _clean_text(action.get("arguments")), _clean_text(action.get("working_directory")),
+             json.dumps(parameter_values, ensure_ascii=False), json.dumps(snapshot, ensure_ascii=False),
+             normalize_output_config(action.get("output_config_json")), _clean_text(trigger_source) or "manual", now, now),
+        )
+    except sqlite3.IntegrityError as exc:
+        if "ux_lp_app_run_active_action" in str(exc) or "UNIQUE constraint failed" in str(exc):
+            raise ValueError("This action already has an active run. Wait for it to finish before running again.")
+        raise
     run_id = int(cur.lastrowid)
     try:
         stdout_log, stderr_log = _create_run_log_files(run_id)
+        outputs, substitutions = _prepare_run_outputs(
+            run_id, owner_user_id, action.get("output_config_json"), parameter_values, conn
+        )
+        argv, parameter_values = _render_run_argv(action, parameter_values, substitutions)
+        argv.extend(str(arg) for arg in (extra_args or []))
+        rendered_arguments = subprocess.list2cmdline(argv)
     except Exception as exc:
         update_app_run(
             run_id,
@@ -1230,11 +1558,14 @@ def create_app_run(app_id, action_id=None, parameter_values=None, extra_args=Non
             error_message=f"Could not create App Run log directory: {exc}",
             conn=conn,
         )
+        conn.commit()
         raise
     conn.execute(
-        "UPDATE lp_app_run SET stdout_log = ?, stderr_log = ?, updated_utc = ? WHERE app_run_id = ?",
-        (stdout_log, stderr_log, _utc_now(), run_id),
+        "UPDATE lp_app_run SET stdout_log = ?, stderr_log = ?, arguments = ?, argv_json = ?, phase = ?, updated_utc = ? WHERE app_run_id = ?",
+        (stdout_log, stderr_log, rendered_arguments, json.dumps(argv, ensure_ascii=False), "Queued", _utc_now(), run_id),
     )
+    if _clean_text(trigger_source) in {"interactive", "manual"}:
+        save_action_preference(app_id, action["app_action_id"], parameter_values, conn=conn, owner_user_id=owner_user_id)
     conn.commit()
     run = app_run_get(run_id, conn=conn)
     run["app"] = app
@@ -1294,6 +1625,20 @@ def app_run_get(run_id, conn=None):
     return _app_run_row(row) if row else None
 
 
+def app_run_get_owned(run_id, conn=None, owner_user_id=None):
+    conn = _get_conn(conn)
+    ensure_apps_schema(conn)
+    owner_user_id = _owner_user_id(owner_user_id)
+    row = conn.execute(
+        "SELECT r.*, a.title AS app_title, a.app_key, ax.action_name, ax.action_type "
+        "FROM lp_app_run r JOIN lp_app a ON a.app_id=r.app_id AND a.owner_user_id IS r.owner_user_id "
+        "LEFT JOIN lp_app_action ax ON ax.app_action_id=r.app_action_id AND ax.owner_user_id IS r.owner_user_id "
+        "WHERE r.app_run_id=? AND r.owner_user_id IS ?",
+        (run_id, owner_user_id),
+    ).fetchone()
+    return _app_run_row(row) if row else None
+
+
 def list_app_runs(app_id, limit=10, conn=None, owner_user_id=None):
     conn = _get_conn(conn)
     ensure_apps_schema(conn)
@@ -1308,6 +1653,45 @@ def list_app_runs(app_id, limit=10, conn=None, owner_user_id=None):
         (owner_user_id, app_id, int(limit)),
     ).fetchall()
     return [_app_run_row(row) for row in rows]
+
+
+def list_action_runs(app_id, action_id, limit=10, conn=None, owner_user_id=None):
+    conn = _get_conn(conn)
+    ensure_apps_schema(conn)
+    owner_user_id = _owner_user_id(owner_user_id)
+    rows = conn.execute(
+        "SELECT r.*, a.title AS app_title, a.app_key, ax.action_name, ax.action_type "
+        "FROM lp_app_run r JOIN lp_app a ON a.app_id=r.app_id AND a.owner_user_id IS r.owner_user_id "
+        "LEFT JOIN lp_app_action ax ON ax.app_action_id=r.app_action_id AND ax.owner_user_id IS r.owner_user_id "
+        "WHERE r.owner_user_id IS ? AND r.app_id=? AND r.app_action_id=? "
+        "ORDER BY r.requested_at DESC, r.app_run_id DESC LIMIT ?",
+        (owner_user_id, app_id, action_id, int(limit)),
+    ).fetchall()
+    return [_app_run_row(row) for row in rows]
+
+
+def list_run_outputs(run_id, conn=None, owner_user_id=None, unrestricted=False):
+    conn = _get_conn(conn)
+    ensure_apps_schema(conn)
+    params = [run_id]
+    where = "app_run_id=?"
+    if not unrestricted:
+        where += " AND owner_user_id IS ?"
+        params.append(_owner_user_id(owner_user_id))
+    rows = conn.execute(
+        f"SELECT * FROM lp_app_run_output WHERE {where} ORDER BY app_run_output_id", params
+    ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["is_available"] = bool(item.get("stored_path") and os.path.isfile(item["stored_path"]))
+        preference = item.get("preview_preference") or "auto"
+        detected = item.get("detected_type") or ""
+        unsafe_inline = detected in {"image/svg+xml", "text/html", "application/xhtml+xml"}
+        item["is_image"] = not unsafe_inline and preference in {"auto", "image"} and detected in {"image/png", "image/jpeg", "image/webp"}
+        item["is_text"] = not unsafe_inline and preference in {"auto", "text"} and detected.startswith("text/")
+        result.append(item)
+    return result
 
 
 def latest_app_run(app_id, conn=None, owner_user_id=None):
@@ -1373,9 +1757,7 @@ def validate_parameter_values(parameter_schema_json, values):
     cleaned = {}
     for param in schema.get("parameters", []):
         name = param["name"]
-        raw_value = values.get(name)
-        if raw_value in (None, ""):
-            raw_value = param.get("default", "")
+        raw_value = values[name] if name in values else param.get("default", "")
         if param.get("required") and raw_value in (None, ""):
             raise ValueError(f"Parameter '{param.get('label') or name}' is required.")
         param_type = param.get("type") or "text"
@@ -1484,14 +1866,24 @@ def run_app_worker(run_id, conn=None):
                 process_id=process_id,
                 conn=conn,
             )
+            conn.execute("UPDATE lp_app_run SET phase='Executing', updated_utc=? WHERE app_run_id=?", (_utc_now(), run_id))
+            conn.commit()
             exit_code = int(process.wait()) if process is not None else 0
+        output_error = ""
+        if exit_code == 0 and _clean_text(run.get("output_config_json")):
+            conn.execute("UPDATE lp_app_run SET phase='Verifying outputs', updated_utc=? WHERE app_run_id=?", (_utc_now(), run_id))
+            conn.commit()
+            output_error = verify_run_outputs(run_id, conn=conn)
         update_app_run(
             run_id,
-            status="Completed" if exit_code == 0 else "Failed",
+            status="Completed" if exit_code == 0 and not output_error else "Failed",
             finished_at=_utc_now(),
             exit_code=exit_code,
+            error_message=output_error or ("Process exited with a nonzero status." if exit_code != 0 else None),
             conn=conn,
         )
+        conn.execute("UPDATE lp_app_run SET phase='Finished', updated_utc=? WHERE app_run_id=?", (_utc_now(), run_id))
+        conn.commit()
         return app_run_get(run_id, conn=conn)
     except Exception as exc:
         update_app_run(
@@ -1528,7 +1920,11 @@ def _start_recorded_run_process(run, stdout_file, stderr_file):
         _open_with_system_default(target)
         return None
     if action_type == "EXECUTABLE":
-        return subprocess.Popen([target] + split_arguments(arguments), cwd=cwd or None, stdout=stdout_file, stderr=stderr_file)
+        try:
+            argv = json.loads(run.get("argv_json") or "[]")
+        except (TypeError, ValueError):
+            argv = split_arguments(arguments)
+        return subprocess.Popen([target] + [str(value) for value in argv], cwd=cwd or None, stdout=stdout_file, stderr=stderr_file)
     if action_type == "COMMAND":
         command = target if not arguments else f"{target} {arguments}"
         return subprocess.Popen(command, cwd=cwd or None, shell=True, stdout=stdout_file, stderr=stderr_file)
@@ -1539,6 +1935,96 @@ def _start_recorded_run_process(run, stdout_file, stderr_file):
         return subprocess.Popen([target] + split_arguments(arguments), cwd=cwd or None, stdout=stdout_file, stderr=stderr_file)
     _open_with_system_default(target)
     return None
+
+
+def _detect_output_type(path):
+    with open(path, "rb") as handle:
+        head = handle.read(32)
+        handle.seek(max(0, os.path.getsize(path) - 16))
+        tail = handle.read(16)
+    image_type = ""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        if b"IEND" not in tail:
+            raise ValueError("PNG is incomplete or corrupt (missing IEND).")
+        image_type = "image/png"
+    elif head.startswith(b"\xff\xd8"):
+        if not tail.endswith(b"\xff\xd9"):
+            raise ValueError("JPEG is incomplete or corrupt.")
+        image_type = "image/jpeg"
+    elif head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        image_type = "image/webp"
+    if image_type:
+        try:
+            from PIL import Image
+
+            with Image.open(path) as image:
+                image.verify()
+        except Exception as exc:
+            raise ValueError(f"Image is corrupt or incomplete: {exc}")
+        return image_type
+    guessed = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    if guessed in {"image/png", "image/jpeg", "image/webp"}:
+        raise ValueError(f"File does not contain a valid {guessed.split('/')[-1].upper()} signature.")
+    if guessed.startswith("text/") or guessed in {"application/json", "application/xml"}:
+        with open(path, "r", encoding="utf-8") as handle:
+            handle.read(65536)
+        return "text/plain" if guessed in {"application/json", "application/xml"} else guessed
+    return guessed
+
+
+def verify_run_outputs(run_id, conn=None):
+    conn = _get_conn(conn)
+    run = app_run_get(run_id, conn=conn)
+    if not run:
+        return "App Run not found while verifying outputs."
+    failures = []
+    warnings = []
+    run_dir, _, _ = _run_log_paths(run_id)
+    output_dir = os.path.join(run_dir, "outputs")
+    for output in list_run_outputs(run_id, conn=conn, unrestricted=True):
+        source = output.get("configured_path") or ""
+        pre_state = _json_load_object(output.get("pre_state_json"))
+        status, details, detected, size, stored = "Verified", "Verified after process exit.", "", None, source
+        try:
+            if not os.path.isfile(source):
+                raise ValueError("File is missing.")
+            size = os.path.getsize(source)
+            if size <= 0:
+                raise ValueError("File is empty.")
+            if os.path.islink(source):
+                raise ValueError("Symbolic-link outputs are not served.")
+            current_state = _file_state(source)
+            try:
+                is_external = os.path.commonpath([os.path.realpath(source), os.path.realpath(output_dir)]) != os.path.realpath(output_dir)
+            except ValueError:
+                is_external = True
+            if is_external and pre_state.get("exists") and all(
+                current_state.get(key) == pre_state.get(key) for key in ("size", "mtime_ns", "sha256")
+            ):
+                raise ValueError("Existing fixed output did not change; use a unique per-run output path when possible.")
+            detected = _detect_output_type(source)
+            if is_external:
+                extension = os.path.splitext(source)[1]
+                stored = os.path.join(output_dir, f"{output['output_key']}{extension}")
+                os.makedirs(output_dir, exist_ok=True)
+                import shutil
+                shutil.copy2(source, stored)
+                details = "Verified changed fixed output and copied it into this run's history."
+        except (OSError, UnicodeError, ValueError) as exc:
+            status, details, stored = "Invalid", str(exc), ""
+            (failures if output.get("required") else warnings).append(f"{output['display_name']}: {exc}")
+        conn.execute(
+            "UPDATE lp_app_run_output SET status=?, detected_type=?, size_bytes=?, stored_path=?, "
+            "verification_details=?, updated_utc=? WHERE app_run_output_id=?",
+            (status, detected, size, stored, details, _utc_now(), output["app_run_output_id"]),
+        )
+    conn.commit()
+    message = "; ".join(failures)
+    if warnings:
+        warning_text = "Optional output warning: " + "; ".join(warnings)
+        conn.execute("UPDATE lp_app_run SET error_message=?, updated_utc=? WHERE app_run_id=?", (warning_text, _utc_now(), run_id))
+        conn.commit()
+    return message
 
 
 def _open_with_system_default(target):
@@ -1644,7 +2130,14 @@ def _app_run_row(row):
     run["requested_display"] = _display_time(run.get("requested_at"))
     run["started_display"] = _display_time(run.get("started_at"))
     run["finished_display"] = _display_time(run.get("finished_at"))
-    run["is_running"] = run.get("status") == "Running"
+    run["is_running"] = run.get("status") in ACTIVE_RUN_STATUSES
+    run["is_terminal"] = run.get("status") in {"Completed", "Failed"}
+    run["parameter_values"] = _json_load_object(run.get("parameter_values_json"))
+    run["action_snapshot"] = _json_load_object(run.get("action_snapshot_json"))
+    if run["action_snapshot"].get("action_type"):
+        run["action_type"] = run["action_snapshot"]["action_type"]
+    if not run.get("action_name"):
+        run["action_name"] = run["action_snapshot"].get("action_name") or "App Action"
     run["stdout_log_name"] = os.path.basename(run.get("stdout_log") or "")
     run["stderr_log_name"] = os.path.basename(run.get("stderr_log") or "")
     return run

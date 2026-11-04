@@ -4078,6 +4078,107 @@ button.calendar-nav {
   vertical-align: top;
 }
 
+.apps-workbench {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.apps-workbench-header,
+.apps-workbench-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 0.7fr);
+  gap: 10px;
+  align-items: start;
+}
+
+.apps-workbench-header h1,
+.apps-workbench-header p,
+.apps-workbench h2 {
+  margin: 0 0 6px;
+}
+
+.apps-workbench-form,
+.apps-workbench-status,
+.apps-workbench-results,
+.apps-workbench-history {
+  border: 1px solid #d8dde5;
+  background: #fafafa;
+  border-radius: 6px;
+  padding: 10px;
+  min-width: 0;
+}
+
+.apps-workbench-notice {
+  border: 1px solid #d7c98b;
+  background: #fffbe8;
+  color: #5c4d12;
+  border-radius: 4px;
+  padding: 6px 8px;
+}
+
+.action-parameter-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.action-parameter-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.action-path-field {
+  display: flex;
+  gap: 4px;
+}
+
+.action-path-field input { min-width: 0; flex: 1; }
+
+.apps-output-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.apps-output-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid #ddd;
+  background: #fff;
+  border-radius: 5px;
+  padding: 8px;
+  min-width: 0;
+}
+
+.apps-output-card img {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+  object-fit: contain;
+  background: #f0f0f0;
+}
+
+.apps-output-card pre {
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: #f5f5f5;
+  border: 1px solid #e1e1e1;
+  padding: 6px;
+}
+
+.apps-previous-results { border-color: #a9bad2; }
+
+@media (max-width: 760px) {
+  .apps-workbench-header,
+  .apps-workbench-columns,
+  .action-parameter-fields { grid-template-columns: minmax(0, 1fr); }
+}
+
 .apps-action-list {
   list-style: none;
   padding: 0;

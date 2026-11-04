@@ -257,6 +257,7 @@
                   {% if action.is_default %}<strong>Default</strong>{% endif %}
                   {% if action.parameter_schema_json %}<strong>Params</strong>{% endif %}
                   <small>{{ action.command }}</small>
+                  <a href="{{ url_for('apps.run_app_action_route', item_id=selected_app.app_id, action_id=action.app_action_id, area=area) }}">Run page</a>
                   <a href="{{ url_for('tasks.add_task_route', area=area, app_action_id=action.app_action_id) }}">Create Task</a>
                 </li>
               {% else %}

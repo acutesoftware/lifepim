@@ -226,6 +226,93 @@ Running a parameterized action directly from Apps shows a small parameter form.
 Running the same action from a Task uses the same validation and launch helper.
 Launching does not mark any Task complete.
 
+### App Run Workbench and Generated Outputs
+
+Parameterized actions and actions with Generated Outputs open a combined Run
+page. The page remembers the last values submitted interactively for that App
+action, while every run keeps its own immutable parameter, command, working
+directory, and output-configuration snapshot. Task, CLI, and Agent launches do
+not replace the interactive remembered values.
+
+The Run page remains editable while a process runs and polls its read-only
+status endpoint about every 1.5 seconds. Only one run of a particular action may
+be active at a time; other actions can run independently. `Use These
+Parameters` copies compatible values from an old run into the form without
+executing it, and `Reset to Defaults` changes only the browser form.
+
+An action can declare a small list of Generated Outputs in the App editor. Each
+entry has a key, label, path template, required flag, preview preference, and an
+optional External/fixed flag. Runtime placeholders use the same `{name}`
+syntax as parameters:
+
+| Placeholder | Meaning |
+| --- | --- |
+| `{run_id}` | Numeric App Run ID. |
+| `{run_dir}` | Private directory for this run. |
+| `{output_dir}` | `outputs` directory inside the run directory. |
+| `{output_<key>}` | Resolved path of the declared output with that key. |
+
+For example, an output with key `image` and path
+`{output_dir}/image.png` is passed to the program as `{output_image}` in the
+normal Arguments field. Undeclared placeholders and name collisions are
+rejected before the external program starts. Non-external outputs must remain
+inside the unique run output directory.
+
+LifePIM verifies outputs only after the child process exits. Required files must
+be regular, readable, nonempty files; PNG, JPEG, and WebP previews receive basic
+format validation. A zero process exit with a missing or invalid required file
+is still a failed run. Text previews are escaped and bounded, raster previews
+use owner-scoped output IDs, and HTML/SVG or other files are download-only.
+
+External/fixed output paths exist for older programs that cannot accept an
+output path. LifePIM records the file's size, nanosecond modification time, and
+SHA-256 hash before execution and accepts it only when the post-run evidence
+changes. It then copies the verified file into the run directory. An identical
+rewrite with unchanged filesystem metadata can be conservatively rejected, so
+unique per-run paths are recommended. LifePIM cannot prevent unrelated external
+writers from changing a fixed file.
+
+#### Ordinary CLI image-generator example
+
+The external generator remains an ordinary independent program. For example:
+
+```python
+# generate_image.py
+import argparse
+from PIL import Image
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--width", type=int, required=True)
+parser.add_argument("--height", type=int, required=True)
+parser.add_argument("--seed", type=int, required=True)
+parser.add_argument("--output", required=True)
+args = parser.parse_args()
+
+Image.new("RGB", (args.width, args.height), (args.seed % 256, 80, 140)).save(args.output)
+```
+
+It still runs directly from a terminal:
+
+```text
+C:\path\to\python.exe generate_image.py --width 1024 --height 1024 --seed 42 --output result.png
+```
+
+Register it in LifePIM as follows:
+
+1. Add or edit an App and create an `EXECUTABLE` action.
+2. Set Target / Command to the generator environment's `python.exe`.
+3. Set Arguments to
+   `"C:\path\to\generate_image.py" --width {width} --height {height} --seed {seed} --output "{output_image}"`.
+4. Add integer execution parameters named `width`, `height`, and `seed`.
+5. Add a required Generated Output with key `image`, path
+   `{output_dir}/image.png`, and preview `image` or `auto`.
+6. Save, open the action's Run page, adjust the values, and run it.
+
+This LifePIM feature does not migrate or modify PROCGEN/rawdata programs. Each
+such program must separately expose a normal CLI argument for its destination,
+write and close its outputs synchronously, wait for renderer children, and exit
+nonzero on failure.
+
 When a Task launches an App, LifePIM records the App Run with trigger source
 `task`. The App execution is still asynchronous. A quick Task launch may return
 with no obvious visible change except normal Task page behavior. A long-running

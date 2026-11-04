@@ -1,42 +1,159 @@
 {% extends "layout.html" %}
+{% macro output_list(outputs, run) %}
+  {% if outputs %}
+    <div class="apps-output-grid">
+      {% for output in outputs %}
+        <article class="apps-output-card">
+          <div><strong>{{ output.display_name }}</strong> <span class="apps-chip">{{ output.status }}</span></div>
+          {% if output.is_available and output.is_image %}
+            <a href="{{ output.download_url }}"><img src="{{ output.preview_url }}&v={{ run.app_run_id }}" alt="{{ output.display_name }}"></a>
+          {% elif output.is_available and output.is_text %}
+            <pre>{{ output.text_preview }}</pre>
+          {% elif not output.is_available %}
+            <p class="apps-muted">Unavailable{% if output.verification_details %}: {{ output.verification_details }}{% endif %}</p>
+          {% endif %}
+          {% if output.is_available %}<a href="{{ output.download_url }}">Download</a>{% endif %}
+          {% if output.size_bytes is not none %}<small>{{ output.size_bytes }} bytes</small>{% endif %}
+        </article>
+      {% endfor %}
+    </div>
+  {% else %}
+    <p class="apps-muted">No generated outputs are available for this run.</p>
+  {% endif %}
+{% endmacro %}
+
 {% block module_content %}
-  {% if error %}
-    <div class="apps-launch-error">{{ error }}</div>
-  {% endif %}
+  <div class="apps-workbench">
+    <header class="apps-workbench-header">
+      <div>
+        <h1>{{ action.action_name }}</h1>
+        <p><strong>{{ item.title }}</strong>{% if item.description %} — {{ item.description }}{% endif %}</p>
+      </div>
+      <nav class="apps-edit-actions">
+        <a href="{{ url_for('apps.view_app_route', item_id=item.app_id, area=area) }}">Back to App</a>
+        <a href="{{ url_for('apps.edit_app_route', item_id=item.app_id, area=area) }}">Edit</a>
+      </nav>
+    </header>
 
-  <form method="post" class="apps-edit-form" action="{{ url_for('apps.run_app_action_route', item_id=item.app_id, action_id=action.app_action_id, area=area) }}">
-    <h1>Run: {{ action.action_name }}</h1>
-    <p>{{ item.title }}{% if action.requires_confirmation %} | confirmation required{% endif %}</p>
-    {% set parameter_prefix = 'param_' %}
-    {% include "widgets/action_parameter_fields.html" %}
-    <div class="apps-edit-actions">
-      <button type="submit">Run</button>
-      <a href="{{ url_for('apps.view_app_route', item_id=item.app_id, area=area) }}">Back to App</a>
+    {% if error %}<div class="apps-launch-error">{{ error }}</div>{% endif %}
+    {% for notice in notices %}<div class="apps-workbench-notice">{{ notice }}</div>{% endfor %}
+
+    <div class="apps-workbench-columns">
+      <form id="apps-run-form" method="post" class="apps-edit-form apps-workbench-form" action="{{ url_for('apps.run_app_action_route', item_id=item.app_id, action_id=action.app_action_id, area=area) }}">
+        <h2>Parameters</h2>
+        {% set parameter_prefix = 'param_' %}
+        {% include "widgets/action_parameter_fields.html" %}
+        {% if not parameter_schema.parameters %}<p class="apps-muted">This action has no adjustable parameters.</p>{% endif %}
+        <div class="apps-edit-actions">
+          <button id="apps-run-button" type="submit" {% if active_run %}disabled{% endif %}>{{ 'Run Again' if recent_runs else 'Run' }}</button>
+          <button id="apps-reset-defaults" type="button">Reset to Defaults</button>
+          {% if active_run %}<span class="apps-muted">Run #{{ active_run.app_run_id }} must finish first.</span>{% endif %}
+        </div>
+      </form>
+
+      <section class="apps-workbench-status" aria-live="polite">
+        <div class="apps-run-header">
+          <h2>Run Status</h2>
+          {% if selected_run %}<a href="{{ url_for('apps.run_app_action_route', item_id=item.app_id, action_id=action.app_action_id, run_id=selected_run.app_run_id, area=area) }}">Refresh</a>{% endif %}
+        </div>
+        <div id="apps-run-status">
+          {% if selected_run %}
+            <dl class="apps-meta">
+              <dt>Run</dt><dd>#{{ selected_run.app_run_id }}</dd>
+              <dt>Status</dt><dd data-run-status>{{ selected_run.status }}{% if selected_run.phase %} — {{ selected_run.phase }}{% endif %}</dd>
+              <dt>Requested</dt><dd>{{ selected_run.requested_display }}</dd>
+              <dt>Elapsed</dt><dd data-run-duration>{{ selected_run.duration_label or '00:00:00' }}</dd>
+              <dt>Exit code</dt><dd data-run-exit>{{ selected_run.exit_code if selected_run.exit_code is not none else '—' }}</dd>
+            </dl>
+            <p data-run-error class="apps-launch-error" {% if not selected_run.error_message %}hidden{% endif %}>{{ selected_run.error_message or '' }}</p>
+            <p><a href="{{ url_for('apps.app_run_log_route', run_id=selected_run.app_run_id, stream='stdout') }}">stdout</a> · <a href="{{ url_for('apps.app_run_log_route', run_id=selected_run.app_run_id, stream='stderr') }}">stderr</a></p>
+          {% else %}
+            <p class="apps-muted">Choose a recent run or start a new one. Opening this page never launches a job.</p>
+          {% endif %}
+        </div>
+      </section>
     </div>
-  </form>
 
-  {% if scan_result %}
-    <div class="apps-scan-result">
-      <h4>Scan Result</h4>
-      <table border="1" cellpadding="5">
-        <tr><th>Scan ID</th><td>{{ scan_result.scan_id }}</td></tr>
-        <tr><th>Status</th><td>{{ scan_result.status }}</td></tr>
-        <tr><th>Provider</th><td>{{ scan_result.provider }}</td></tr>
-        <tr><th>Files seen</th><td>{{ scan_result.files_seen }}</td></tr>
-        <tr><th>New</th><td>{{ scan_result.new }}</td></tr>
-        <tr><th>Changed</th><td>{{ scan_result.changed }}</td></tr>
-        <tr><th>Deleted</th><td>{{ scan_result.deleted }}</td></tr>
-        <tr><th>Reactivated</th><td>{{ scan_result.reactivated }}</td></tr>
-        <tr><th>Unchanged</th><td>{{ scan_result.unchanged }}</td></tr>
-        <tr><th>Errors</th><td>{{ scan_result.errors }}</td></tr>
-      </table>
-      {% if scan_result.error_messages %}
-        <ul>
-          {% for message in scan_result.error_messages %}
-            <li>{{ message }}</li>
-          {% endfor %}
-        </ul>
+    {% if selected_run %}
+      <section class="apps-workbench-results">
+        <h2>Generated Outputs — Run #{{ selected_run.app_run_id }}</h2>
+        <div id="apps-run-outputs">{{ output_list(selected_outputs, selected_run) }}</div>
+      </section>
+    {% endif %}
+
+    {% if active_run and previous_run and previous_outputs %}
+      <section class="apps-workbench-results apps-previous-results">
+        <h2>Previous Successful Result — Run #{{ previous_run.app_run_id }} ({{ previous_run.finished_display }})</h2>
+        <p class="apps-muted">These files belong to an earlier successful run while the new run is still executing.</p>
+        {{ output_list(previous_outputs, previous_run) }}
+      </section>
+    {% endif %}
+
+    <section class="apps-workbench-history">
+      <h2>Recent Runs</h2>
+      {% if recent_runs %}
+        <div class="tabular-scroll"><table class="apps-run-table">
+          <thead><tr><th>Run</th><th>Requested</th><th>Status</th><th>Duration</th><th>Exit</th><th>Controls</th></tr></thead>
+          <tbody>{% for run in recent_runs %}<tr>
+            <td>#{{ run.app_run_id }}</td><td>{{ run.requested_display }}</td><td>{{ run.status }}</td>
+            <td>{{ run.duration_label or '—' }}</td><td>{{ run.exit_code if run.exit_code is not none else '—' }}</td>
+            <td><a href="{{ url_for('apps.run_app_action_route', item_id=item.app_id, action_id=action.app_action_id, run_id=run.app_run_id, area=area) }}">View</a>{% if run.parameter_values_json %} · <a href="{{ url_for('apps.run_app_action_route', item_id=item.app_id, action_id=action.app_action_id, use_run=run.app_run_id, area=area) }}">Use These Parameters</a>{% endif %}</td>
+          </tr>{% endfor %}</tbody>
+        </table></div>
+      {% else %}<p class="apps-muted">No runs yet.</p>{% endif %}
+    </section>
+  </div>
+
+  <script>
+    (() => {
+      const form = document.getElementById('apps-run-form');
+      const defaults = {{ defaults|tojson }};
+      document.getElementById('apps-reset-defaults')?.addEventListener('click', () => {
+        Object.entries(defaults).forEach(([name, value]) => {
+          const input = form?.elements.namedItem('param_' + name);
+          if (!input) return;
+          if (input.type === 'checkbox') input.checked = ['1', 'true', 'on', 'yes'].includes(String(value).toLowerCase());
+          else input.value = value ?? '';
+        });
+      });
+      {% if selected_run and not selected_run.is_terminal %}
+      const statusUrl = {{ url_for('apps.app_run_status_route', run_id=selected_run.app_run_id)|tojson }};
+      let stopped = false;
+      const renderOutputs = (outputs) => {
+        const root = document.getElementById('apps-run-outputs');
+        if (!root || !outputs.length) return;
+        root.replaceChildren();
+        const grid = document.createElement('div'); grid.className = 'apps-output-grid';
+        outputs.forEach((output) => {
+          const card = document.createElement('article'); card.className = 'apps-output-card';
+          const title = document.createElement('strong'); title.textContent = output.display_name + ' — ' + output.status; card.append(title);
+          if (output.is_available && output.is_image) { const img = document.createElement('img'); img.src = output.preview_url + '&v={{ selected_run.app_run_id }}'; img.alt = output.display_name; card.append(img); }
+          if (output.is_available && output.is_text) { const pre = document.createElement('pre'); pre.textContent = output.text_preview || ''; card.append(pre); }
+          if (output.is_available) { const link = document.createElement('a'); link.href = output.download_url; link.textContent = 'Download'; card.append(link); }
+          else { const msg = document.createElement('p'); msg.className = 'apps-muted'; msg.textContent = output.verification_details || 'Unavailable'; card.append(msg); }
+          grid.append(card);
+        }); root.append(grid);
+      };
+      const poll = async () => {
+        if (stopped) return;
+        try {
+          const response = await fetch(statusUrl, {headers: {'Accept': 'application/json'}});
+          if (!response.ok) throw new Error('Status request failed');
+          const payload = await response.json(), run = payload.run;
+          document.querySelector('[data-run-status]').textContent = run.status + (run.phase ? ' — ' + run.phase : '');
+          document.querySelector('[data-run-duration]').textContent = run.duration_label || '00:00:00';
+          document.querySelector('[data-run-exit]').textContent = run.exit_code ?? '—';
+          const error = document.querySelector('[data-run-error]'); error.textContent = run.error_message || ''; error.hidden = !run.error_message;
+          if (payload.outputs?.some((output) => output.status !== 'Pending')) renderOutputs(payload.outputs);
+          if (run.is_terminal) { document.getElementById('apps-run-button').disabled = false; stopped = true; return; }
+        } catch (error) {
+          const box = document.querySelector('[data-run-error]'); box.textContent = 'Could not refresh status. Retrying…'; box.hidden = false;
+        }
+        if (!stopped) window.setTimeout(poll, 1500);
+      };
+      window.addEventListener('pagehide', () => { stopped = true; });
+      window.setTimeout(poll, 1000);
       {% endif %}
-    </div>
-  {% endif %}
+    })();
+  </script>
 {% endblock %}

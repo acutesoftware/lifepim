@@ -99,6 +99,7 @@ def _action_values(form):
                 "working_directory": workdirs[idx] if idx < len(workdirs) else "",
                 "arguments": args[idx] if idx < len(args) else "",
                 "parameter_schema_json": _parameter_schema_from_action_form(form, idx),
+                "output_config_json": _output_config_from_action_form(form, idx),
                 "agent_allowed": str(idx) in agent_allowed,
                 "requires_confirmation": str(idx) in requires_confirmation,
                 "sort_order": idx * 10,
@@ -106,6 +107,28 @@ def _action_values(form):
             }
         )
     return rows
+
+
+def _output_config_from_action_form(form, idx):
+    outputs = []
+    keys = form.getlist(f"output_key_{idx}")
+    labels = form.getlist(f"output_label_{idx}")
+    paths = form.getlist(f"output_path_{idx}")
+    previews = form.getlist(f"output_preview_{idx}")
+    required = set(form.getlist(f"output_required_{idx}"))
+    external = set(form.getlist(f"output_external_{idx}"))
+    for output_idx, key in enumerate(keys):
+        if not (key or "").strip() and not (paths[output_idx] if output_idx < len(paths) else "").strip():
+            continue
+        outputs.append({
+            "key": key,
+            "label": labels[output_idx] if output_idx < len(labels) else "",
+            "path": paths[output_idx] if output_idx < len(paths) else "",
+            "preview": previews[output_idx] if output_idx < len(previews) else "auto",
+            "required": str(output_idx) in required,
+            "external": str(output_idx) in external,
+        })
+    return {"version": 1, "outputs": outputs}
 
 
 def _parameter_schema_from_action_form(form, idx):
@@ -351,7 +374,7 @@ def launch_app_route(item_id):
     try:
         item = apps_model.app_get(item_id)
         action = (item or {}).get("default_action")
-        if action and apps_model.action_has_parameters(action):
+        if action and apps_model.action_uses_workbench(action):
             return _render_run(item, action)
         apps_model.launch_action(item_id, trigger_source="manual")
     except Exception as exc:
@@ -365,7 +388,7 @@ def launch_app_action_route(item_id, action_id):
     area = _area()
     try:
         action = apps_model.app_action_get(action_id)
-        if action and apps_model.action_has_parameters(action):
+        if action and apps_model.action_uses_workbench(action):
             return _render_run(apps_model.app_get(item_id), action)
         apps_model.launch_action(item_id, action_id=action_id, trigger_source="manual")
     except Exception as exc:
@@ -392,8 +415,9 @@ def _render_edit(item, area, error=""):
     actions = list(item.get("actions", [])) if item else []
     for action in actions:
         action["parameter_schema"] = apps_model.parameter_schema_from_json(action.get("parameter_schema_json"))
+        action["output_config"] = apps_model.output_config_from_json(action.get("output_config_json"))
     for _ in range(3):
-        actions.append({"parameter_schema": {"version": 1, "parameters": []}})
+        actions.append({"parameter_schema": {"version": 1, "parameters": []}, "output_config": {"version": 1, "outputs": []}})
     return render_template(
         "apps_edit.html",
         active_tab="apps",
@@ -409,12 +433,56 @@ def _render_edit(item, area, error=""):
         area_options=apps_model.area_options(selected_area_ids),
         actions=actions,
         parameter_type_options=apps_model.PARAMETER_TYPE_OPTIONS,
+        output_preview_options=apps_model.OUTPUT_PREVIEW_OPTIONS,
     )
 
 
-def _render_run(item, action, error=""):
+def _output_view(output):
+    result = dict(output)
+    output_id = output["app_run_output_id"]
+    result["download_url"] = url_for("apps.app_run_output_route", output_id=output_id)
+    result["preview_url"] = url_for("apps.app_run_output_route", output_id=output_id, preview=1)
+    result["text_preview"] = ""
+    if output.get("is_available") and output.get("is_text"):
+        try:
+            with open(output["stored_path"], "r", encoding="utf-8", errors="replace") as handle:
+                result["text_preview"] = handle.read(32768)
+        except OSError:
+            result["is_available"] = False
+    return result
+
+
+def _render_run(item, action, error="", submitted_values=None, selected_run_id=None, use_run_id=None, notices=None):
     schema = apps_model.parameter_schema_from_json(action.get("parameter_schema_json"))
-    values = apps_model.default_parameter_values(action.get("parameter_schema_json"))
+    notices = list(notices or [])
+    selected_run = apps_model.app_run_get_owned(selected_run_id) if selected_run_id else None
+    if selected_run and (selected_run.get("app_id") != item["app_id"] or selected_run.get("app_action_id") != action["app_action_id"]):
+        selected_run = None
+    if submitted_values is not None:
+        values = apps_model.default_parameter_values(action.get("parameter_schema_json"), submitted_values)
+    elif use_run_id:
+        historical = apps_model.app_run_get_owned(use_run_id)
+        if not historical or historical.get("app_id") != item["app_id"] or historical.get("app_action_id") != action["app_action_id"]:
+            abort(404)
+        if not historical.get("parameter_values_json"):
+            notices.append("That legacy run has no saved parameter snapshot.")
+            values = apps_model.default_parameter_values(action.get("parameter_schema_json"))
+        else:
+            values, warnings = apps_model.reconcile_parameter_values(action.get("parameter_schema_json"), historical["parameter_values"])
+            notices.extend(warnings)
+    else:
+        remembered = apps_model.get_action_preference(item["app_id"], action["app_action_id"])
+        values, warnings = apps_model.reconcile_parameter_values(action.get("parameter_schema_json"), remembered or {})
+        notices.extend(warnings)
+    recent_runs = apps_model.list_action_runs(item["app_id"], action["app_action_id"], limit=12)
+    active_run = next((run for run in recent_runs if run["is_running"]), None)
+    selected_outputs = [_output_view(value) for value in apps_model.list_run_outputs(selected_run["app_run_id"])] if selected_run else []
+    previous_run = None
+    previous_outputs = []
+    if active_run:
+        previous_run = next((run for run in recent_runs if run["status"] == "Completed" and run["app_run_id"] != active_run["app_run_id"]), None)
+        if previous_run:
+            previous_outputs = [_output_view(value) for value in apps_model.list_run_outputs(previous_run["app_run_id"])]
     return render_template(
         "apps_run.html",
         active_tab="apps",
@@ -427,7 +495,14 @@ def _render_run(item, action, error=""):
         parameter_schema=schema,
         parameter_values=values,
         error=error,
-        scan_result=None,
+        notices=notices,
+        selected_run=selected_run,
+        selected_outputs=selected_outputs,
+        recent_runs=recent_runs,
+        active_run=active_run,
+        previous_run=previous_run,
+        previous_outputs=previous_outputs,
+        defaults=apps_model.default_parameter_values(action.get("parameter_schema_json")),
         area=_area(),
     )
 
@@ -439,45 +514,76 @@ def run_app_action_route(item_id, action_id):
     if not item or not action or action.get("app_id") != item_id:
         abort(404)
     if request.method == "POST":
+        raw_values = apps_model.parameter_values_from_form(request.form, action.get("parameter_schema_json"), prefix="param_")
         try:
-            values = apps_model.parameter_values_from_form(request.form, action.get("parameter_schema_json"), prefix="param_")
-            apps_model.launch_action(item_id, action_id=action_id, parameter_values=values, trigger_source="manual")
-            return redirect(url_for("apps.view_app_route", item_id=item_id, **_args_with(message=f"{action.get('action_name') or 'App Action'} launched.")))
+            result = apps_model.launch_action(item_id, action_id=action_id, parameter_values=raw_values, trigger_source="manual")
+            if result.get("run_id"):
+                return redirect(url_for("apps.run_app_action_route", item_id=item_id, action_id=action_id, run_id=result["run_id"], area=_area()))
+            return redirect(url_for("apps.view_app_route", item_id=item_id, area=_area()))
         except Exception as exc:
-            schema = apps_model.parameter_schema_from_json(action.get("parameter_schema_json"))
-            values = apps_model.default_parameter_values(
-                action.get("parameter_schema_json"),
-                apps_model.parameter_values_from_form(request.form, action.get("parameter_schema_json"), prefix="param_"),
-            )
-            return render_template(
-                "apps_run.html",
-                active_tab="apps",
-                tabs=get_tabs(),
-                side_tabs=get_side_tabs(),
-                content_title=f"Run: {action.get('action_name') or item.get('title')}",
-                content_html="",
-                item=item,
-                action=action,
-                parameter_schema=schema,
-                parameter_values=values,
-                error=str(exc),
-                scan_result=None,
-                area=_area(),
-            )
-    return _render_run(item, action)
+            return _render_run(item, action, error=str(exc), submitted_values=raw_values)
+    return _render_run(
+        item, action,
+        selected_run_id=request.args.get("run_id", type=int),
+        use_run_id=request.args.get("use_run", type=int),
+    )
 
 
 @apps_bp.route("/run/<int:run_id>/log/<stream>")
 def app_run_log_route(run_id, stream):
     if stream not in {"stdout", "stderr"}:
         abort(404)
-    run = apps_model.app_run_get(run_id)
+    run = apps_model.app_run_get_owned(run_id)
     if not run:
         abort(404)
     path = run.get(f"{stream}_log")
     if not path or not os.path.exists(path):
         abort(404)
     return send_file(path, mimetype="text/plain")
+
+
+@apps_bp.route("/run/<int:run_id>/status")
+def app_run_status_route(run_id):
+    run = apps_model.app_run_get_owned(run_id)
+    if not run:
+        abort(404)
+    outputs = [_output_view(value) for value in apps_model.list_run_outputs(run_id)]
+    return jsonify({
+        "run": {key: run.get(key) for key in (
+            "app_run_id", "app_id", "app_action_id", "status", "phase", "requested_display", "started_display",
+            "finished_display", "duration_label", "exit_code", "error_message", "is_terminal"
+        )},
+        "outputs": [{key: output.get(key) for key in (
+            "app_run_output_id", "output_key", "display_name", "required", "status", "detected_type", "size_bytes",
+            "verification_details", "is_available", "is_image", "is_text", "download_url", "preview_url", "text_preview"
+        )} for output in outputs],
+    })
+
+
+@apps_bp.route("/output/<int:output_id>/file")
+def app_run_output_route(output_id):
+    owner_id = apps_model._owner_user_id()
+    conn = apps_model._get_conn()
+    row = conn.execute(
+        "SELECT o.*, r.app_id FROM lp_app_run_output o JOIN lp_app_run r ON r.app_run_id=o.app_run_id "
+        "AND r.owner_user_id IS o.owner_user_id WHERE o.app_run_output_id=? AND o.owner_user_id IS ?",
+        (output_id, owner_id),
+    ).fetchone()
+    if not row:
+        abort(404)
+    output = dict(row)
+    path = output.get("stored_path") or ""
+    run_dir = os.path.realpath(os.path.join(apps_model._run_base_dir(), str(output["app_run_id"])))
+    resolved = os.path.realpath(path)
+    try:
+        safe = os.path.commonpath([run_dir, resolved]) == run_dir
+    except ValueError:
+        safe = False
+    if not safe or os.path.islink(path) or not os.path.isfile(path):
+        abort(404)
+    inline = request.args.get("preview") == "1" and output.get("detected_type") in {"image/png", "image/jpeg", "image/webp"}
+    return send_file(path, mimetype=output.get("detected_type") or "application/octet-stream", as_attachment=not inline,
+                     download_name=os.path.basename(path))
 
 
 @apps_bp.route("/browse-path")
