@@ -3959,10 +3959,15 @@ def upload_note_image_route(note_id):
         return jsonify({"error": f"Unable to save image: {exc}"}), 500
     link_path = relative_folder.rstrip("/") + "/" + os.path.basename(target_path)
     link_path = link_path.replace("\\", "/")
+    fit_screen = (request.form.get("fit_screen") or "").strip().lower() in {"1", "true", "yes", "on"}
+    if fit_screen:
+        image_markdown = f'<img src="{link_path}" alt="image" class="fit-to-screen">'
+    else:
+        image_markdown = f'<img src="{link_path}" alt="image">'
     return jsonify({
         "ok": True,
         "path": link_path,
-        "markdown": f"![image]({link_path})",
+        "markdown": image_markdown,
         "obsidian": f"![[{link_path}]]",
     })
 

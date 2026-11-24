@@ -975,7 +975,30 @@ class TestNoteCreation(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(os.path.isfile(saved_path))
         self.assertEqual(payload["path"], "00-META/08-Attachments/My Photo.png")
-        self.assertEqual(payload["markdown"], "![image](00-META/08-Attachments/My Photo.png)")
+        self.assertEqual(
+            payload["markdown"],
+            '<img src="00-META/08-Attachments/My Photo.png" alt="image">',
+        )
+
+    def test_upload_note_image_can_insert_fit_to_screen_markup(self):
+        notes_root = os.path.join(self.tmpdir.name, "DATA", "notes")
+        note_dir = os.path.join(notes_root, "Projects")
+        note_id, _created = self._create_note_record("fit upload note", note_dir, area="")
+
+        response = self._notes_test_app().test_client().post(
+            f"/notes/api/upload-image/{note_id}",
+            data={
+                "image": (BytesIO(b"fake png bytes"), "Wide Photo.png"),
+                "fit_screen": "yes",
+            },
+            content_type="multipart/form-data",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.get_json()["markdown"],
+            '<img src="00-META/08-Attachments/Wide Photo.png" alt="image" class="fit-to-screen">',
+        )
 
     def test_autosave_maintains_note_links_table_with_target_ids(self):
         note_dir = os.path.join(self.tmpdir.name, "wiki_save")

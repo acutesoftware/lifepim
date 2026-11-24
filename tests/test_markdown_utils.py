@@ -21,12 +21,12 @@ class TestMarkdownUtils(unittest.TestCase):
 
     def test_relative_markdown_and_html_images_use_asset_resolver(self):
         html = markdown_utils.render_markdown(
-            '![alt](my photo.jpg)\n<img src="Media/diagram.png">',
+            '![alt](my photo.jpg)\n<img src="Media/my diagram.png">',
             asset_resolver=lambda name: "/notes/asset/7/" + name.replace(" ", "%20"),
         )
 
         self.assertIn('<img src="/notes/asset/7/my%20photo.jpg" alt="alt"', html)
-        self.assertIn('src="/notes/asset/7/Media/diagram.png"', html)
+        self.assertIn('src="/notes/asset/7/Media/my%20diagram.png"', html)
 
     def test_remote_images_are_left_as_remote_images(self):
         html = markdown_utils.render_markdown(
@@ -35,6 +35,16 @@ class TestMarkdownUtils(unittest.TestCase):
         )
 
         self.assertIn("https://example.com/pic.jpg", html)
+
+    def test_html_image_size_and_fit_class_are_preserved(self):
+        rendered = markdown_utils.render_markdown(
+            '<img src="photo.jpg" alt="Photo" width="400" class="fit-to-screen">',
+            asset_resolver=lambda name: "/notes/asset/7/" + name,
+        )
+
+        self.assertIn('src="/notes/asset/7/photo.jpg"', rendered)
+        self.assertIn('width="400"', rendered)
+        self.assertIn('class="fit-to-screen"', rendered)
 
     def test_fenced_tree_renders_as_code_block(self):
         text = (

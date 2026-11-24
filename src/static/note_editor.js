@@ -17,6 +17,7 @@
   const toolbar = qs(".note-markdown-toolbar");
   const wikiPopup = qs("#note-wiki-popup");
   const previewEl = qs("#note-editor-preview");
+  const imageFitDialog = qs("#note-image-fit-dialog");
   const metadataInputs = Array.from(document.querySelectorAll("[data-note-metadata-field]"));
   const noteId = editor.dataset.noteId || "";
   const webDraft = editor.dataset.webDraft === "true";
@@ -448,18 +449,41 @@
     const input = document.createElement("input");
     input.type = "file";
     input.accept = "image/*";
-    input.addEventListener("change", () => {
+    input.addEventListener("change", async () => {
       const file = input.files && input.files[0];
       if (file) {
-        void uploadImage(file);
+        const fitScreen = await chooseImageFit();
+        if (fitScreen !== null) {
+          void uploadImage(file, fitScreen);
+        }
       }
     });
     input.click();
   }
 
-  async function uploadImage(file) {
+  function chooseImageFit() {
+    if (!imageFitDialog || typeof imageFitDialog.showModal !== "function") {
+      return Promise.resolve(window.confirm("Fit this image to the full width of the note?"));
+    }
+    return new Promise((resolve) => {
+      imageFitDialog.returnValue = "cancel";
+      imageFitDialog.addEventListener("close", () => {
+        if (imageFitDialog.returnValue === "fit") {
+          resolve(true);
+        } else if (imageFitDialog.returnValue === "natural") {
+          resolve(false);
+        } else {
+          resolve(null);
+        }
+      }, { once: true });
+      imageFitDialog.showModal();
+    });
+  }
+
+  async function uploadImage(file, fitScreen) {
     const form = new FormData();
     form.append("image", file);
+    form.append("fit_screen", fitScreen ? "yes" : "no");
     setStatus("Uploading image...");
     try {
       const resp = await fetch(uploadImageUrl, {

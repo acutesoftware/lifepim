@@ -19,7 +19,9 @@ _OBSIDIAN_WIKI_LINK_RE = re.compile(r"(?<!!)\[\[([^\]\n]+)\]\]")
 _LIFEPIM_IMG_RE = re.compile(r"\[img\](.*?)\[/img\]", re.IGNORECASE | re.DOTALL)
 _MARKDOWN_IMG_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 _MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)]+)\)")
-_HTML_IMG_RE = re.compile(r"(?is)<img\b([^>]*?)\bsrc\s*=\s*(['\"]?)([^'\"\s>]+)\2([^>]*)>")
+_HTML_IMG_RE = re.compile(
+    r'''(?is)<img\b([^>]*?)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))([^>]*)>'''
+)
 _FENCE_RE = re.compile(r"^```[\w+-]*\s*$")
 _FENCE_CLOSE_RE = re.compile(r"^```\s*$")
 
@@ -97,14 +99,14 @@ def _convert_html_images(text, asset_resolver):
         return text
 
     def _replace(match):
-        source = match.group(3).strip()
+        source = next((value for value in match.group(2, 3, 4) if value is not None), "").strip()
         if not source or _is_absolute_asset(source):
             return match.group(0)
         resolved = _resolve_asset(source, asset_resolver)
         return '<img{0}src="{1}"{2}>'.format(
             match.group(1),
             html.escape(resolved, quote=True),
-            match.group(4),
+            match.group(5),
         )
 
     return _HTML_IMG_RE.sub(_replace, text)

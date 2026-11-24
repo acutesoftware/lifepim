@@ -29,6 +29,17 @@
                   data-file-hash="{{ note_state.sha256 if note_state else '' }}"
                   style="width:100%; min-height:60vh; font-family:inherit;">{{ note_text }}</textarea>
         <div id="note-wiki-popup" class="note-wiki-popup" hidden></div>
+        <dialog id="note-image-fit-dialog" class="note-image-fit-dialog">
+          <form method="dialog">
+            <h3>Fit image to screen?</h3>
+            <p>Choose whether this image should expand to the full width of the note.</p>
+            <div class="note-image-fit-actions">
+              <button type="submit" value="natural">No — natural size</button>
+              <button type="submit" value="fit">Yes — fit to screen</button>
+              <button type="submit" value="cancel">Cancel</button>
+            </div>
+          </form>
+        </dialog>
         <div class="note-editor-preview-shell">
           <div class="note-editor-preview-title">Preview</div>
           <div id="note-editor-preview" class="note-rendered-content note-editor-preview"></div>

@@ -280,6 +280,36 @@ View modes:
 | Sample | Shows the first and last configured number of lines. |
 | Metadata | Shows database metadata from `lp_notes`. |
 
+#### Image sizing in Markdown
+
+Images normally render at their natural size and shrink when necessary to stay
+inside the note. The **Browse image** button asks whether each selected image
+should instead fit the full width of the note.
+
+Use an HTML image tag without the `fit-to-screen` class for natural size:
+
+```html
+<img src="00-META/08-Attachments/photo.jpg" alt="Photo">
+```
+
+Add `class="fit-to-screen"` to expand the image to the full note width:
+
+```html
+<img src="00-META/08-Attachments/photo.jpg" alt="Photo" class="fit-to-screen">
+```
+
+To switch between the two methods, add or remove only the
+`class="fit-to-screen"` text. To request a particular width, use the `width`
+attribute; the image will still shrink on a narrower screen:
+
+```html
+<img src="00-META/08-Attachments/photo.jpg" alt="Photo" width="400">
+```
+
+Standard Markdown images such as `![Photo](photo.jpg)`, LifePIM
+`[img]photo.jpg[/img]` tags, and Obsidian `![[photo.jpg]]` embeds use natural
+size and remain capped at the note width.
+
 ### New Note from Webpage
 
 Choose **Add Note → From Webpage**, paste an HTTP/HTTPS URL, choose a method, and click **Fetch Page**.

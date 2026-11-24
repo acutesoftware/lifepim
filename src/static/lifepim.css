@@ -7312,10 +7312,40 @@ body.freeze-headers .note-card-page .note-card-grid {
 
 .note-rendered-content img {
   display: block;
-  width: 100%;
   max-width: 100%;
   height: auto;
   box-sizing: border-box;
+}
+
+.note-rendered-content img.fit-to-screen {
+  width: 100%;
+}
+
+.note-image-fit-dialog {
+  max-width: 430px;
+  padding: 20px;
+  border: 1px solid #9aa0a6;
+  border-radius: 6px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.22);
+}
+
+.note-image-fit-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.note-image-fit-dialog h3 {
+  margin: 0 0 8px;
+}
+
+.note-image-fit-dialog p {
+  margin: 0 0 16px;
+}
+
+.note-image-fit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
 }
 
 .note-rendered-content .wiki-link-ambiguous,
