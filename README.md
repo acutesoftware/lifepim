@@ -167,14 +167,12 @@ to preserve.
 
 More operational detail is in [doc/deploy.md](doc/deploy.md).
 
-## Network and legacy companion code
+## Network and Pocket sync
 
-LifePIM is supported only at `http://127.0.0.1:9741`. Public-note,
-Pocket/mobile and logger API code remains for legacy compatibility but is
-disabled by default and is outside the reviewed security model. Do not enable
-those routes or place LifePIM behind a LAN reverse proxy. See
-[doc/network.md](doc/network.md) and
-[doc/review_security.md](doc/review_security.md).
+The browser UI stays on `http://127.0.0.1:9741`. On the Windows desktop at
+`192.168.1.99`, `src\DEPLOY_PROD.BAT` also starts a restricted HTTPS listener
+for Pocket sync. See [doc/deploy.md](doc/deploy.md) for setup and
+[doc/network.md](doc/network.md) for access restrictions.
 
 ## Legacy per-user file roots
 

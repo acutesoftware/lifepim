@@ -221,6 +221,16 @@ class TestPocketApi(unittest.TestCase):
         with self.assertRaises(ValueError):
             create_pocket_pairing_code(4)
 
+    def test_pocket_password_login_is_rate_limited(self):
+        with patch("modules.pocket_api.routes.security.authenticate_user", return_value=None) as authenticate:
+            for expected in [401] * 5 + [429]:
+                response = self.client.post(
+                    "/api/pocket/v1/auth/login",
+                    json={"username": "duncanmobile", "password": "wrong"},
+                )
+                self.assertEqual(response.status_code, expected)
+            self.assertEqual(authenticate.call_count, 5)
+
     def test_registration_rate_limit_activates_after_failures(self):
         for _ in range(5):
             self.client.post(

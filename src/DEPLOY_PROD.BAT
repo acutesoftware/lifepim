@@ -1,11 +1,16 @@
 @echo off
 setlocal EnableExtensions
 
-set "ROOT_DIR=D:\DATA_LLM\dev\lifepim-desktop"
+for %%I in ("%~dp0..") do set "ROOT_DIR=%%~fI"
 set "PROD_DIR=C:\apps\LifePIM_Prod"
 set "PROD_SRC=%PROD_DIR%\src"
 set "PYTHON_EXE=%PROD_DIR%\.venv\Scripts\python.exe"
 set "LIFEPIM_PORT=9741"
+set "LIFEPIM_HOST=127.0.0.1"
+set "LIFEPIM_ENV=production"
+set "LIFEPIM_ENABLE_POCKET_API=1"
+set "LIFEPIM_ENABLE_PUBLIC_NOTES=0"
+set "LIFEPIM_ENABLE_LOGGER_API=0"
 set "PROD_LOG_DIR=%PROD_DIR%\logs"
 set "PROD_START_LOG=%PROD_LOG_DIR%\run_desktop_last.log"
 
@@ -18,6 +23,12 @@ if not exist "%ROOT_DIR%\src\app.py" (
   echo ERROR: Source tree not found at %ROOT_DIR%
   exit /b 1
 )
+
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT_DIR%\scripts\prod\pocket_https.ps1" Check -ProdDir "%PROD_DIR%"
+if errorlevel 1 exit /b %ERRORLEVEL%
+
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT_DIR%\scripts\prod\pocket_https.ps1" Stop -ProdDir "%PROD_DIR%"
+if errorlevel 1 exit /b %ERRORLEVEL%
 
 echo Stopping any LifePIM listener on port %LIFEPIM_PORT%.
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
@@ -81,5 +92,8 @@ if errorlevel 1 (
   exit /b 1
 )
 
-echo Deploy complete. Production is listening on port %LIFEPIM_PORT%.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PROD_DIR%\scripts\prod\pocket_https.ps1" Start -ProdDir "%PROD_DIR%"
+if errorlevel 1 exit /b %ERRORLEVEL%
+
+echo Deploy complete. Desktop: http://127.0.0.1:%LIFEPIM_PORT%/notes/   Pocket: https://192.168.1.99
 exit /b 0

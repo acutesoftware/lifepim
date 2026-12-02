@@ -2497,8 +2497,11 @@ def password_login_route():
     device_id = (payload.get("device_id") or "").strip() or str(uuid.uuid4())
     device_name = (payload.get("device_name") or payload.get("name") or "").strip()
     platform = (payload.get("platform") or "").strip()
+    if _registration_rate_limited(username=username, device_id=device_id):
+        return _json_error("authentication_failed", 429)
     user = security.authenticate_user(username, password)
     if not user:
+        _record_registration_attempt(False, username=username, device_id=device_id, reason="invalid_password")
         log_network("pocket_password_login_failed", username=username, device_id=device_id, remote_addr=_client_ip())
         return _json_error("authentication_failed", 401)
     raw_token = secrets.token_urlsafe(48)

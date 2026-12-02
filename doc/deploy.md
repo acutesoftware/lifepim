@@ -1,7 +1,7 @@
 # LifePIM Desktop deployment
 
-This deployment is for one trusted owner on one Windows desktop. LifePIM is not
-a LAN service, public website or multi-user security boundary.
+This deployment is for one trusted owner on one Windows desktop. Its browser
+UI stays local. The production deploy also supports Pocket from the private LAN.
 
 ## Install
 
@@ -54,15 +54,31 @@ set LIFEPIM_PORT=9741
 src\RUN_DESKTOP.BAT
 ```
 
-Do not use `0.0.0.0`, a LAN address, a reverse proxy, port forwarding or a
-public tunnel. See `doc/network.md` for listener verification.
+Keep Waitress on loopback. See `doc/network.md` for listener verification.
 
 ## Feature flags
 
-Public note routes, Pocket/mobile endpoints and logger API endpoints default to
-disabled. Their opt-in environment variables are retained only for legacy
-compatibility and are outside the supported security model. Do not enable them
-for this deployment.
+Public notes, Pocket and logger APIs default to disabled. The production batch
+enables Pocket and keeps public notes and the logger API disabled.
+
+## Deploy production with Pocket sync
+
+The desktop must have `192.168.1.99` on a trusted Private Windows network.
+Use the Windows account that owns the existing Caddy CA in
+`%APPDATA%\Caddy\pki\authorities\local`. The deploy uses the installed
+`C:\apps\caddy\caddy_windows_amd64.exe`.
+
+Run this once in administrator PowerShell from the repository root:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\prod\pocket_https.ps1 Firewall
+```
+
+Then run `src\DEPLOY_PROD.BAT` as your normal user. Open the desktop browser
+at `http://127.0.0.1:9741/notes/`. In Pocket, enter `192.168.1.99` and sign
+in with your LifePIM username and password. The batch verifies the local login
+page, Pocket HTTPS with the existing CA, and rejection of unauthenticated sync
+and LAN access to the browser UI.
 
 ## Updates and checks
 
@@ -74,9 +90,6 @@ After updating source:
 .venv\Scripts\python.exe -m compileall -q src tests
 .venv\Scripts\python.exe -m unittest tests.test_local_security tests.test_caddy_lan_hosts
 ```
-
-`src\DEPLOY_PROD.BAT` uses the local `/login` page as its readiness check. It no
-longer relies on a disabled mobile API.
 
 ## Data safety
 

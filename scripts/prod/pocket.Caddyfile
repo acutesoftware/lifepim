@@ -1,0 +1,38 @@
+{
+	admin off
+	persist_config off
+	auto_https disable_redirects
+	skip_install_trust
+	servers {
+		protocols h1 h2
+	}
+}
+
+(pocket_upstream) {
+	header_up Host 127.0.0.1:9741
+	header_up -Cookie
+}
+
+https://192.168.1.99 {
+	bind 192.168.1.99
+	tls internal
+
+	@pocket {
+		remote_ip 192.168.1.0/24
+		path /api/pocket/v1/health /api/pocket/v1/auth/login /api/pocket/v1/auth/register-device /api/pocket/v1/auth/logout-device /api/pocket/v1/sync/manifest /api/pocket/v1/sync/push
+	}
+	@item {
+		remote_ip 192.168.1.0/24
+		method GET
+		path_regexp ^/api/pocket/v1/items/[0-9a-f-]{36}$
+	}
+	route {
+		reverse_proxy @pocket 127.0.0.1:9741 {
+			import pocket_upstream
+		}
+		reverse_proxy @item 127.0.0.1:9741 {
+			import pocket_upstream
+		}
+		respond 404
+	}
+}
